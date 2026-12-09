@@ -257,7 +257,9 @@ def ask_openrouter(prompt):
 
 def think(prompt):
     """Return a reply string, or raise."""
-    order = ["openrouter", "aiarmy", "gemini"] if BACKEND_MODE == "auto" else [BACKEND_MODE]
+    # Gemini answers reliably, so it goes first. OpenRouter is the spare brain
+    # behind it, not in front of it. AI ARMY is last: it 502s most of the time.
+    order = ["gemini", "openrouter", "aiarmy"] if BACKEND_MODE == "auto" else [BACKEND_MODE]
     errors = []
     for backend in order:
         try:
@@ -343,6 +345,36 @@ def clean_prompt(message, me):
     return text
 
 
+MEDIA_KEYS = ("video", "video_note", "photo", "document", "animation", "audio", "voice")
+
+
+def media_kind(message):
+    """Which kind of file the message carries, if any."""
+    for key in MEDIA_KEYS:
+        if message.get(key):
+            return key
+    return ""
+
+
+def send_reply(token, chat_id, message, name, reply, kind="replied"):
+    reply = (reply or "").strip()[:MAX_REPLY]
+    if not reply:
+        return
+    try:
+        sent = api_call(token, "sendMessage", chat_id=chat_id, text=reply,
+                        reply_to_message_id=message.get("message_id"),
+                        allow_sending_without_reply=True, timeout=30)
+        sent_id = (sent or {}).get("message_id")
+        if sent_id:
+            with SENT_LOCK:
+                SENT.append((token, chat_id, sent_id))
+        bump("replies", last_reply_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        log(kind, "msg=%s to %s: %s" % (sent_id, name, reply[:120]), token)
+    except TelegramError as exc:
+        log("send-fail", str(exc)[:300], token)
+        bump("errors")
+
+
 def handle_message(token, update):
     me = identity(token)
     message = update.get("message") or update.get("edited_message") or {}
@@ -385,12 +417,25 @@ def handle_message(token, update):
     else:
         return bump("ignored")
 
-    prompt = clean_prompt(message, me)
-    if not prompt:
-        prompt = "سلّم على الجروب في سطر واحد."
     name = sender.get("first_name") or "عضو"
     who = me["first_name"] or me["username"] or "بوت"
     is_lead = bool(LEAD_BOT and me["username"] == LEAD_BOT)
+    text_raw = (message.get("text") or message.get("caption") or "").strip()
+
+    # A file with no caption used to fall through to a greeting, so a video sent
+    # with no text got silence. The lead answers files, because the file itself
+    # never reaches whoever does the work: it has to come through the DM.
+    if not text_raw and media_kind(message) and (is_lead or chat_type == "private"):
+        return send_reply(token, chat_id, message, name,
+                          "وصلني الملف. ابعتهولي في الشات الخاص هنا، "
+                          "عشان الملف نفسه مش بيوصل للي شغال عليه.",
+                          kind="replied-media")
+
+    prompt = clean_prompt(message, me)
+    if not prompt:
+        if not (is_lead or chat_type == "private"):
+            return bump("ignored")
+        prompt = "سلّم على الجروب في سطر واحد."
     full_prompt = ("أنت %s، واحد من فريق بوتات في جروب تليجرام اسمه «My army». "
                    "%s"
                    "العضو %s كتب: %s\n"
@@ -410,20 +455,7 @@ def handle_message(token, update):
         bump("errors")
         reply = "معلش، الدماغ مش راضية ترد دلوقتي. جرّب تاني بعد شوية."
 
-    reply = reply.strip()[:MAX_REPLY]
-    try:
-        sent = api_call(token, "sendMessage", chat_id=chat_id, text=reply,
-                        reply_to_message_id=message.get("message_id"),
-                        allow_sending_without_reply=True, timeout=30)
-        sent_id = (sent or {}).get("message_id")
-        if sent_id:
-            with SENT_LOCK:
-                SENT.append((token, chat_id, sent_id))
-        bump("replies", last_reply_at=time.strftime("%Y-%m-%d %H:%M:%S"))
-        log("replied", "msg=%s to %s: %s" % (sent_id, name, reply[:120]), token)
-    except TelegramError as exc:
-        log("send-fail", str(exc)[:300], token)
-        bump("errors")
+    send_reply(token, chat_id, message, name, reply)
 
 
 def process(token, update):
