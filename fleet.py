@@ -420,7 +420,14 @@ def webhook_url(index):
     return "%s/tg/%d" % (PUBLIC_URL, index)
 
 
-def register_webhooks():
+def register_webhooks(drop_pending=False):
+    """Register the webhook for every bot.
+
+    drop_pending is only for a deliberate reset: on a normal boot the service
+    must NOT drop updates, because a free instance sleeps and Telegram queues
+    what arrives meanwhile. Dropping on every boot would silently swallow a
+    message sent while the instance was down.
+    """
     if not PUBLIC_URL:
         return {"ok": False, "error": "PUBLIC_URL / RENDER_EXTERNAL_URL is not set"}
     out = []
@@ -429,7 +436,7 @@ def register_webhooks():
         try:
             me = identity(token)
             item["username"] = me["username"]
-            params = {"url": webhook_url(index), "drop_pending_updates": True,
+            params = {"url": webhook_url(index), "drop_pending_updates": bool(drop_pending),
                       "allowed_updates": ["message", "edited_message"]}
             if WEBHOOK_SECRET:
                 params["secret_token"] = WEBHOOK_SECRET
@@ -508,7 +515,11 @@ class Handler(BaseHTTPRequestHandler):
             if ADMIN_KEY and key != ADMIN_KEY:
                 self._json(403, {"ok": False, "error": "bad key"})
                 return
-            self._json(200, register_webhooks() if path == "/setup" else remove_webhooks())
+            if path == "/setup":
+                drop = (query.get("drop") or ["0"])[0] in ("1", "true", "yes")
+                self._json(200, register_webhooks(drop_pending=drop))
+            else:
+                self._json(200, remove_webhooks())
             return
         if path == "/feed":
             key = (query.get("key") or [""])[0]
