@@ -34,6 +34,7 @@ Environment
   WEBHOOK_SECRET    optional shared secret sent with every webhook
 """
 
+import base64
 import hmac
 import json
 import os
@@ -107,6 +108,23 @@ MAX_REPLY = 3500
 AIARMY_TIMEOUT = int(env("AIARMY_TIMEOUT", "5"))
 GEMINI_TIMEOUT = int(env("GEMINI_TIMEOUT", "20"))
 OPENROUTER_TIMEOUT = int(env("OPENROUTER_TIMEOUT", "25"))
+# Reading a file with a model takes much longer than a text reply.
+MEDIA_TIMEOUT = int(env("MEDIA_TIMEOUT", "90"))
+# Telegram will not serve a bot a file over 20 MB, so stay under it.
+MAX_MEDIA = int(env("MAX_MEDIA_BYTES", str(18 * 1024 * 1024)))
+MEDIA_ACK = ("وصلني الملف. ابعتهولي في الشات الخاص هنا، "
+             "عشان الملف نفسه مش بيوصل للي شغال عليه.")
+MEDIA_PROMPT = (
+    "انت مخرج ومونتير مصري شاطر. العضو %s بعت الملف ده في جروب شغل.\n"
+    "لو الملف فيديو: فككه لشوت ليست مرقمة، كل شوت في سطر واحد بالشكل ده:\n"
+    "الشوت 1 | من 0.0 لـ 1.2 ث | المدة 1.2 ث | كادر واسع | كاميرا ثابتة | "
+    "مفيش نص على الشاشة | الصوت: وصف قصير | الانتقال: قطع مباشر\n"
+    "وبعد الشوت ليست اكتب سطرين بس: الإيقاع العام، والانتقالات اللي اتستخدمت.\n"
+    "لو الملف صورة: اكتب وصف تفصيلي للمشهد، الكادر والإضاءة والألوان والعناصر "
+    "وأي نص موجود في الصورة.\n"
+    "اكتب بالمصري، من غير مقدمات ولا اعتذارات. لو حاجة مش واضحة قول إنها مش "
+    "واضحة بدل ما تخترعها."
+)
 
 print("fleet: %d token(s), backend=%s, group=%s, public=%s"
       % (len(BOT_TOKENS), BACKEND_MODE, ALLOWED_GROUP_ID, PUBLIC_URL or "unset"),
@@ -372,6 +390,73 @@ def media_kind(message):
     return ""
 
 
+def fetch_media(token, message):
+    """Download the file a message carries. Returns (bytes, mime, kind)."""
+    kind = media_kind(message)
+    if not kind:
+        return None, "", ""
+    if kind == "photo":
+        best = max(message["photo"], key=lambda p: (p.get("file_size") or 0, p.get("width") or 0))
+        file_id = best.get("file_id")
+        mime = "image/jpeg"
+        declared = best.get("file_size") or 0
+    else:
+        obj = message.get(kind) or {}
+        file_id = obj.get("file_id")
+        mime = obj.get("mime_type") or {
+            "video": "video/mp4",
+            "video_note": "video/mp4",
+            "animation": "video/mp4",
+            "audio": "audio/mpeg",
+            "voice": "audio/ogg",
+        }.get(kind, "application/octet-stream")
+        declared = obj.get("file_size") or 0
+    if not file_id:
+        return None, "", kind
+    if declared and declared > MAX_MEDIA:
+        raise RuntimeError("file_too_big")
+    got = api_call(token, "getFile", file_id=file_id, timeout=30)
+    path = (got or {}).get("file_path")
+    if not path:
+        raise RuntimeError("no_file_path")
+    url = "https://api.telegram.org/file/bot%s/%s" % (token, path)
+    with urllib.request.urlopen(url, timeout=60) as resp:
+        data = resp.read(MAX_MEDIA + 1)
+    if len(data) > MAX_MEDIA:
+        raise RuntimeError("file_too_big")
+    return data, mime, kind
+
+
+def ask_gemini_media(prompt, data, mime):
+    """Send a file to Gemini and get text back."""
+    if not GEMINI_KEYS:
+        raise RuntimeError("no gemini keys")
+    blob = base64.b64encode(data).decode("ascii")
+    body = {"contents": [{"role": "user", "parts": [
+        {"text": prompt},
+        {"inline_data": {"mime_type": mime, "data": blob}},
+    ]}], "generationConfig": {"maxOutputTokens": 2048}}
+    errors = []
+    for model in GEMINI_MODELS:
+        for idx, key in enumerate(GEMINI_KEYS):
+            url = "%s/models/%s:generateContent?key=%s" % (
+                GEMINI_BASE, model, urllib.parse.quote(key))
+            try:
+                payload = post_json(url, body, timeout=MEDIA_TIMEOUT)
+                candidates = payload.get("candidates") or []
+                if not candidates:
+                    raise RuntimeError("no candidates")
+                parts = (candidates[0].get("content") or {}).get("parts") or []
+                text = "".join(p.get("text", "") for p in parts).strip()
+                if not text:
+                    raise RuntimeError("empty text")
+                return text
+            except Exception as exc:
+                errors.append("%s/key%d: %s" % (model, idx, type(exc).__name__))
+                continue
+    raise RuntimeError("media: " + "; ".join(errors))
+
+
 def send_reply(token, chat_id, message, name, reply, kind="replied"):
     reply = (reply or "").strip()[:MAX_REPLY]
     if not reply:
@@ -439,13 +524,22 @@ def handle_message(token, update):
     text_raw = (message.get("text") or message.get("caption") or "").strip()
 
     # A file with no caption used to fall through to a greeting, so a video sent
-    # with no text got silence. The lead answers files, because the file itself
-    # never reaches whoever does the work: it has to come through the DM.
-    if not text_raw and media_kind(message) and (is_lead or chat_type == "private"):
-        return send_reply(token, chat_id, message, name,
-                          "وصلني الملف. ابعتهولي في الشات الخاص هنا، "
-                          "عشان الملف نفسه مش بيوصل للي شغال عليه.",
-                          kind="replied-media")
+    # with no text got silence. Now the lead actually opens the file and answers
+    # with a shot list, and only falls back to the short line if the read fails.
+    if media_kind(message) and (is_lead or chat_type == "private"):
+        try:
+            data, mime, kind = fetch_media(token, message)
+            if not data:
+                raise RuntimeError("no_media_bytes")
+            ask = MEDIA_PROMPT % name
+            if text_raw:
+                ask += "\nكلام العضو مع الملف: %s" % text_raw[:500]
+            reply = ask_gemini_media(ask, data, mime)
+            return send_reply(token, chat_id, message, name, reply, kind="replied-media")
+        except Exception as exc:
+            log("media-fail", type(exc).__name__, token)
+            return send_reply(token, chat_id, message, name, MEDIA_ACK,
+                              kind="replied-media-fallback")
 
     prompt = clean_prompt(message, me)
     if not prompt:
@@ -620,6 +714,34 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     removed.append("fail:%s:%s" % (message_id, str(exc)[:60]))
             self._json(200, {"ok": True, "deleted": removed})
+            return
+        if path == "/analyze":
+            # Admin-only dry run of the media path: reads a file the fleet can
+            # already see and returns the breakdown without posting anything.
+            key = (query.get("key") or [""])[0]
+            if not ADMIN_KEY or key != ADMIN_KEY:
+                self._json(403, {"ok": False, "error": "bad key"})
+                return
+            file_id = (query.get("file_id") or [""])[0]
+            mime = (query.get("mime") or ["video/mp4"])[0]
+            if not file_id or not BOT_TOKENS:
+                self._json(400, {"ok": False, "error": "file_id required"})
+                return
+            try:
+                got = api_call(BOT_TOKENS[0], "getFile", file_id=file_id, timeout=30)
+                fpath = (got or {}).get("file_path")
+                if not fpath:
+                    raise RuntimeError("no_file_path")
+                url = "https://api.telegram.org/file/bot%s/%s" % (BOT_TOKENS[0], fpath)
+                with urllib.request.urlopen(url, timeout=60) as resp:
+                    data = resp.read(MAX_MEDIA + 1)
+                if len(data) > MAX_MEDIA:
+                    raise RuntimeError("file_too_big")
+                text = ask_gemini_media(MEDIA_PROMPT % "Mo", data, mime)
+                self._json(200, {"ok": True, "bytes": len(data), "text": text})
+            except Exception as exc:
+                log("analyze-fail", type(exc).__name__)
+                self._json(500, {"ok": False, "error": type(exc).__name__})
             return
         if path == "/log":
             key = (query.get("key") or [""])[0]
