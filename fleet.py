@@ -48,6 +48,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 TELEGRAM_API = "https://api.telegram.org"
 BOOT = time.time()
 
+# Config can also arrive as a mounted secret file (Render Secret Files), which
+# keeps the whole fleet's tokens out of the dashboard's environment editor.
+# Real environment variables always win over the file.
+for _candidate in ("/etc/secrets/fleet.env",
+                   os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet.env")):
+    if os.path.exists(_candidate):
+        with open(_candidate, encoding="utf-8") as _fh:
+            for _line in _fh:
+                _line = _line.strip()
+                if not _line or _line.startswith("#") or "=" not in _line:
+                    continue
+                _k, _v = _line.split("=", 1)
+                os.environ.setdefault(_k.strip(), _v.strip())
+        print("fleet: loaded config from %s" % _candidate, flush=True)
+
 
 # --------------------------------------------------------------------- config
 def env(name, default=""):
