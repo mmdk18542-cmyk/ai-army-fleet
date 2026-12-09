@@ -83,6 +83,9 @@ BOT_TOKENS = split_list(env("BOT_TOKENS") or env("TELEGRAM_BOT_TOKEN"))
 ALLOWED_GROUP_ID = env("ALLOWED_GROUP_ID")
 ALLOWED_USER_ID = env("ALLOWED_USER_ID")
 GROUP_REPLY_MODE = env("GROUP_REPLY_MODE", "mention").lower()
+# One bot answers every human message in the group so the fleet never looks
+# dead to someone who forgets the @mention. The rest stay mention/reply only.
+LEAD_BOT = env("LEAD_BOT", "musemusemusemusebot").lower()
 BACKEND_MODE = env("BACKEND_MODE", "auto").lower()
 AIARMY_URL = env("AIARMY_URL", "https://ai-army-3d-api.onrender.com").rstrip("/")
 AIARMY_AGENT_ID = env("AIARMY_AGENT_ID", "1")
@@ -298,6 +301,14 @@ def first_seen(update_id):
         return True
 
 
+def other_fleet_bot_addressed(me, text):
+    """True when the message calls out a different bot in the fleet."""
+    with IDENTITY_LOCK:
+        others = [v["username"] for v in IDENTITY.values()
+                  if v.get("username") and v["username"] != me["username"]]
+    return any(("@" + name) in text for name in others)
+
+
 def addressed_to(me, message):
     """Is this group message aimed at this bot?"""
     if GROUP_REPLY_MODE == "all":
@@ -309,6 +320,12 @@ def addressed_to(me, message):
     reply = message.get("reply_to_message") or {}
     author = reply.get("from") or {}
     if author.get("id") == me["id"]:
+        return True
+    # The lead answers any human message in the group, unless the message is
+    # calling out another bot, which then owns the answer. Bot senders never
+    # reach here at all (handle_message drops them), so a lead reply can never
+    # trigger another bot.
+    if LEAD_BOT and username == LEAD_BOT and not other_fleet_bot_addressed(me, text):
         return True
     return False
 
@@ -336,15 +353,17 @@ def handle_message(token, update):
 
     if chat_type in ("group", "supergroup") and str(chat_id) == str(ALLOWED_GROUP_ID):
         with FEED_LOCK:
-            FEED.append({
-                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "message_id": message.get("message_id"),
-                "sender": sender.get("first_name") or sender.get("username") or "?",
-                "username": sender.get("username") or "",
-                "is_bot": bool(sender.get("is_bot")),
-                "text": (message.get("text") or message.get("caption") or "")[:2000],
-                "seen_by": me["username"],
-            })
+            # Every bot's webhook sees the same group message; keep one row.
+            if not any(item["message_id"] == message.get("message_id") for item in FEED):
+                FEED.append({
+                    "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "message_id": message.get("message_id"),
+                    "sender": sender.get("first_name") or sender.get("username") or "?",
+                    "username": sender.get("username") or "",
+                    "is_bot": bool(sender.get("is_bot")),
+                    "text": (message.get("text") or message.get("caption") or "")[:2000],
+                    "seen_by": me["username"],
+                })
 
     if sender.get("is_bot"):
         return bump("ignored")
@@ -371,10 +390,13 @@ def handle_message(token, update):
         prompt = "سلّم على الجروب في سطر واحد."
     name = sender.get("first_name") or "عضو"
     who = me["first_name"] or me["username"] or "بوت"
+    is_lead = bool(LEAD_BOT and me["username"] == LEAD_BOT)
     full_prompt = ("أنت %s، واحد من فريق بوتات في جروب تليجرام اسمه «My army». "
+                   "%s"
                    "العضو %s كتب: %s\n"
                    "رد بإيجاز (سطرين أو تلاتة) بالعامية المصرية، بصفتك البوت ده، "
-                   "من غير ما تعرّف نفسك في كل مرة." % (who, name, prompt))
+                   "من غير ما تعرّف نفسك في كل مرة."
+                   % (who, name, ("أنت البوت المسؤول عن الرد على أي رسالة في الجروب. " if is_lead else ""), prompt))
 
     try:
         api_call(token, "sendChatAction", chat_id=chat_id, action="typing", timeout=15)
