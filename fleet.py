@@ -98,7 +98,7 @@ PUBLIC_URL = (env("PUBLIC_URL") or env("RENDER_EXTERNAL_URL")).rstrip("/")
 ADMIN_KEY = env("ADMIN_KEY")
 WEBHOOK_SECRET = env("WEBHOOK_SECRET")
 MAX_REPLY = 3500
-AIARMY_TIMEOUT = int(env("AIARMY_TIMEOUT", "8"))
+AIARMY_TIMEOUT = int(env("AIARMY_TIMEOUT", "5"))
 GEMINI_TIMEOUT = int(env("GEMINI_TIMEOUT", "20"))
 OPENROUTER_TIMEOUT = int(env("OPENROUTER_TIMEOUT", "25"))
 
@@ -274,6 +274,13 @@ SEEN_LOCK = threading.Lock()
 STATS = {"updates": 0, "replies": 0, "ignored": 0, "errors": 0, "last_reply_at": None}
 STATS_LOCK = threading.Lock()
 
+# Last group messages the fleet saw, for a read-only dashboard feed.
+FEED = deque(maxlen=200)
+FEED_LOCK = threading.Lock()
+# (token, message_id) of messages this process sent, so a bot can delete them.
+SENT = deque(maxlen=200)
+SENT_LOCK = threading.Lock()
+
 
 def bump(name, **extra):
     with STATS_LOCK:
@@ -325,6 +332,18 @@ def handle_message(token, update):
     chat_id = chat.get("id")
     chat_type = chat.get("type")
 
+    if chat_type in ("group", "supergroup") and str(chat_id) == str(ALLOWED_GROUP_ID):
+        with FEED_LOCK:
+            FEED.append({
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "message_id": message.get("message_id"),
+                "sender": sender.get("first_name") or sender.get("username") or "?",
+                "username": sender.get("username") or "",
+                "is_bot": bool(sender.get("is_bot")),
+                "text": (message.get("text") or message.get("caption") or "")[:2000],
+                "seen_by": me["username"],
+            })
+
     if sender.get("is_bot"):
         return bump("ignored")
     if sender.get("id") == me["id"]:
@@ -349,7 +368,11 @@ def handle_message(token, update):
     if not prompt:
         prompt = "سلّم على الجروب في سطر واحد."
     name = sender.get("first_name") or "عضو"
-    full_prompt = ("رسالة من %s في جروب «My army»: %s" % (name, prompt))
+    who = me["first_name"] or me["username"] or "بوت"
+    full_prompt = ("أنت %s، واحد من فريق بوتات في جروب تليجرام اسمه «My army». "
+                   "العضو %s كتب: %s\n"
+                   "رد بإيجاز (سطرين أو تلاتة) بالعامية المصرية، بصفتك البوت ده، "
+                   "من غير ما تعرّف نفسك في كل مرة." % (who, name, prompt))
 
     try:
         api_call(token, "sendChatAction", chat_id=chat_id, action="typing", timeout=15)
@@ -365,11 +388,15 @@ def handle_message(token, update):
 
     reply = reply.strip()[:MAX_REPLY]
     try:
-        api_call(token, "sendMessage", chat_id=chat_id, text=reply,
-                 reply_to_message_id=message.get("message_id"),
-                 allow_sending_without_reply=True, timeout=30)
+        sent = api_call(token, "sendMessage", chat_id=chat_id, text=reply,
+                        reply_to_message_id=message.get("message_id"),
+                        allow_sending_without_reply=True, timeout=30)
+        sent_id = (sent or {}).get("message_id")
+        if sent_id:
+            with SENT_LOCK:
+                SENT.append((token, chat_id, sent_id))
         bump("replies", last_reply_at=time.strftime("%Y-%m-%d %H:%M:%S"))
-        log("replied", "to %s: %s" % (name, reply[:120]), token)
+        log("replied", "msg=%s to %s: %s" % (sent_id, name, reply[:120]), token)
     except TelegramError as exc:
         log("send-fail", str(exc)[:300], token)
         bump("errors")
@@ -480,6 +507,36 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"ok": False, "error": "bad key"})
                 return
             self._json(200, register_webhooks() if path == "/setup" else remove_webhooks())
+            return
+        if path == "/feed":
+            key = (query.get("key") or [""])[0]
+            if ADMIN_KEY and key != ADMIN_KEY:
+                self._json(403, {"ok": False, "error": "bad key"})
+                return
+            try:
+                limit = min(int((query.get("limit") or ["50"])[0]), 200)
+            except ValueError:
+                limit = 50
+            with FEED_LOCK:
+                items = list(FEED)[-limit:]
+            self._json(200, {"ok": True, "group": ALLOWED_GROUP_ID, "count": len(items), "messages": items})
+            return
+        if path == "/cleanup":
+            key = (query.get("key") or [""])[0]
+            if ADMIN_KEY and key != ADMIN_KEY:
+                self._json(403, {"ok": False, "error": "bad key"})
+                return
+            with SENT_LOCK:
+                pending = list(SENT)
+                SENT.clear()
+            removed = []
+            for token, chat_id, message_id in pending:
+                try:
+                    api_call(token, "deleteMessage", chat_id=chat_id, message_id=message_id, timeout=15)
+                    removed.append(message_id)
+                except Exception as exc:
+                    removed.append("fail:%s:%s" % (message_id, str(exc)[:60]))
+            self._json(200, {"ok": True, "deleted": removed})
             return
         if path == "/log":
             with LOG_LOCK:
