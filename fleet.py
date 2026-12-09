@@ -87,14 +87,20 @@ BACKEND_MODE = env("BACKEND_MODE", "auto").lower()
 AIARMY_URL = env("AIARMY_URL", "https://ai-army-3d-api.onrender.com").rstrip("/")
 AIARMY_AGENT_ID = env("AIARMY_AGENT_ID", "1")
 GEMINI_KEYS = split_list(env("GEMINI_API_KEYS"))
-GEMINI_MODEL = env("GEMINI_MODEL", "gemini-2.0-flash")
+GEMINI_MODEL = env("GEMINI_MODEL", "")
+GEMINI_MODELS = split_list(env("GEMINI_MODELS", "gemini-3.5-flash,gemini-3.1-flash-lite"))
+if GEMINI_MODEL and GEMINI_MODEL not in GEMINI_MODELS:
+    GEMINI_MODELS.insert(0, GEMINI_MODEL)
+OPENROUTER_KEYS = split_list(env("OPENROUTER_API_KEYS"))
+OPENROUTER_MODELS = split_list(env("OPENROUTER_MODELS", "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-lightning:free"))
 GEMINI_BASE = env("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
 PUBLIC_URL = (env("PUBLIC_URL") or env("RENDER_EXTERNAL_URL")).rstrip("/")
 ADMIN_KEY = env("ADMIN_KEY")
 WEBHOOK_SECRET = env("WEBHOOK_SECRET")
 MAX_REPLY = 3500
-AIARMY_TIMEOUT = int(env("AIARMY_TIMEOUT", "30"))
-GEMINI_TIMEOUT = int(env("GEMINI_TIMEOUT", "30"))
+AIARMY_TIMEOUT = int(env("AIARMY_TIMEOUT", "15"))
+GEMINI_TIMEOUT = int(env("GEMINI_TIMEOUT", "20"))
+OPENROUTER_TIMEOUT = int(env("OPENROUTER_TIMEOUT", "25"))
 
 print("fleet: %d token(s), backend=%s, group=%s, public=%s"
       % (len(BOT_TOKENS), BACKEND_MODE, ALLOWED_GROUP_ID, PUBLIC_URL or "unset"),
@@ -191,37 +197,62 @@ GEMINI_NEXT = {"i": 0}
 
 
 def ask_gemini(prompt):
+    """Gemini, walking the model list and the key list on failure."""
     if not GEMINI_KEYS:
         raise RuntimeError("no gemini keys")
     errors = []
     with GEMINI_LOCK:
         start = GEMINI_NEXT["i"]
-    for step in range(len(GEMINI_KEYS)):
-        idx = (start + step) % len(GEMINI_KEYS)
-        key = GEMINI_KEYS[idx]
-        url = "%s/models/%s:generateContent?key=%s" % (GEMINI_BASE, GEMINI_MODEL, urllib.parse.quote(key))
-        body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
-        try:
-            payload = post_json(url, body, timeout=GEMINI_TIMEOUT)
-            candidates = payload.get("candidates") or []
-            if not candidates:
-                raise RuntimeError("no candidates")
-            parts = (candidates[0].get("content") or {}).get("parts") or []
-            text = "".join(p.get("text", "") for p in parts).strip()
-            if not text:
-                raise RuntimeError("empty text")
-            with GEMINI_LOCK:
-                GEMINI_NEXT["i"] = (idx + 1) % len(GEMINI_KEYS)
-            return text
-        except Exception as exc:
-            errors.append("key%d: %s" % (idx, str(exc)[:120]))
-            continue
+    for model in GEMINI_MODELS:
+        for step in range(len(GEMINI_KEYS)):
+            idx = (start + step) % len(GEMINI_KEYS)
+            key = GEMINI_KEYS[idx]
+            url = "%s/models/%s:generateContent?key=%s" % (GEMINI_BASE, model, urllib.parse.quote(key))
+            body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+            try:
+                payload = post_json(url, body, timeout=GEMINI_TIMEOUT)
+                candidates = payload.get("candidates") or []
+                if not candidates:
+                    raise RuntimeError("no candidates")
+                parts = (candidates[0].get("content") or {}).get("parts") or []
+                text = "".join(p.get("text", "") for p in parts).strip()
+                if not text:
+                    raise RuntimeError("empty text")
+                with GEMINI_LOCK:
+                    GEMINI_NEXT["i"] = (idx + 1) % len(GEMINI_KEYS)
+                return text
+            except Exception as exc:
+                errors.append("%s/key%d: %s" % (model, idx, str(exc)[:90]))
+                continue
     raise RuntimeError("; ".join(errors) or "gemini failed")
+
+
+def ask_openrouter(prompt):
+    """OpenRouter, walking the model list and the key list on failure."""
+    if not OPENROUTER_KEYS:
+        raise RuntimeError("no openrouter keys")
+    errors = []
+    for model in OPENROUTER_MODELS:
+        for idx, key in enumerate(OPENROUTER_KEYS):
+            try:
+                payload = post_json("https://openrouter.ai/api/v1/chat/completions",
+                                    {"model": model, "messages": [{"role": "user", "content": prompt}]},
+                                    headers={"Authorization": "Bearer %s" % key},
+                                    timeout=OPENROUTER_TIMEOUT)
+                choices = payload.get("choices") or []
+                text = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+                if not text:
+                    raise RuntimeError(str(payload.get("error", "empty reply"))[:90])
+                return text
+            except Exception as exc:
+                errors.append("%s/key%d: %s" % (model, idx, str(exc)[:90]))
+                continue
+    raise RuntimeError("; ".join(errors) or "openrouter failed")
 
 
 def think(prompt):
     """Return a reply string, or raise."""
-    order = ["aiarmy", "gemini"] if BACKEND_MODE == "auto" else [BACKEND_MODE]
+    order = ["aiarmy", "gemini", "openrouter"] if BACKEND_MODE == "auto" else [BACKEND_MODE]
     errors = []
     for backend in order:
         try:
@@ -229,6 +260,8 @@ def think(prompt):
                 return ask_aiarmy(prompt)
             if backend in ("gemini", "local"):
                 return ask_gemini(prompt)
+            if backend == "openrouter":
+                return ask_openrouter(prompt)
         except Exception as exc:
             errors.append("%s: %s" % (backend, str(exc)[:160]))
             log("brain-fail", "%s failed: %s" % (backend, str(exc)[:160]))
