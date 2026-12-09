@@ -34,6 +34,7 @@ Environment
   WEBHOOK_SECRET    optional shared secret sent with every webhook
 """
 
+import hmac
 import json
 import os
 import threading
@@ -125,13 +126,28 @@ LOG_LOCK = threading.Lock()
 RECENT = deque(maxlen=60)
 
 
-def log(kind, text, token=None):
+def bot_index(token):
+    """Which fleet slot a token belongs to, so logs never need a name."""
+    try:
+        return BOT_TOKENS.index(token)
+    except (ValueError, AttributeError):
+        return -1
+
+
+def log(kind, code="", token=None):
+    """Record a diagnostic line.
+
+    /log is admin-only, and it stores no personal data: never a member's name,
+    never reply text, never a token or an error string that might carry a key.
+    Kind, a short machine code (message ids, counters, backend names) and the
+    bot slot are enough to tell what happened.
+    """
     stamp = time.strftime("%H:%M:%S")
-    who = " [%s]" % mask(token) if token else ""
-    line = "%s %s%s %s" % (stamp, kind, who, text)
+    code = " ".join(str(code).split())[:80]
+    line = "%s %s bot=%d %s" % (stamp, kind, bot_index(token), code)
     print(line, flush=True)
     with LOG_LOCK:
-        RECENT.append({"t": stamp, "kind": kind, "bot": mask(token) if token else "", "text": text[:400]})
+        RECENT.append({"t": stamp, "kind": kind, "bot": bot_index(token), "code": code})
 
 
 # ------------------------------------------------------------------- telegram
@@ -271,7 +287,7 @@ def think(prompt):
                 return ask_openrouter(prompt)
         except Exception as exc:
             errors.append("%s: %s" % (backend, str(exc)[:160]))
-            log("brain-fail", "%s failed: %s" % (backend, str(exc)[:160]))
+            log("brain-fail", backend)
     raise RuntimeError(" | ".join(errors) or "no backend")
 
 
@@ -369,9 +385,9 @@ def send_reply(token, chat_id, message, name, reply, kind="replied"):
             with SENT_LOCK:
                 SENT.append((token, chat_id, sent_id))
         bump("replies", last_reply_at=time.strftime("%Y-%m-%d %H:%M:%S"))
-        log(kind, "msg=%s to %s: %s" % (sent_id, name, reply[:120]), token)
+        log(kind, "msg=%s" % sent_id, token)
     except TelegramError as exc:
-        log("send-fail", str(exc)[:300], token)
+        log("send-fail", "reply_to=%s" % message.get("message_id"), token)
         bump("errors")
 
 
@@ -404,10 +420,10 @@ def handle_message(token, update):
 
     if chat_type in ("group", "supergroup"):
         if not ALLOWED_GROUP_ID:
-            log("ignore", "ALLOWED_GROUP_ID is not set", token)
+            log("ignore", "no_group_id", token)
             return bump("ignored")
         if str(chat_id) != str(ALLOWED_GROUP_ID):
-            log("ignore", "group %s is not the allowed group" % chat_id, token)
+            log("ignore", "wrong_group", token)
             return bump("ignored")
         if not addressed_to(me, message):
             return bump("ignored")
@@ -451,7 +467,7 @@ def handle_message(token, update):
     try:
         reply = think(full_prompt)
     except Exception as exc:
-        log("think-fail", str(exc)[:300], token)
+        log("think-fail", "backends_failed", token)
         bump("errors")
         reply = "معلش، الدماغ مش راضية ترد دلوقتي. جرّب تاني بعد شوية."
 
@@ -464,9 +480,9 @@ def process(token, update):
         if not first_seen(update.get("update_id")):
             return
         handle_message(token, update)
-    except Exception:
+    except Exception as exc:
         bump("errors")
-        log("crash", traceback.format_exc()[-500:], token)
+        log("crash", type(exc).__name__, token)
 
 
 # -------------------------------------------------------------------- webhooks
@@ -501,7 +517,7 @@ def register_webhooks(drop_pending=False):
             item["ok"] = False
             item["error"] = str(exc)[:200]
         out.append(item)
-        log("setup", "%s -> %s" % (item.get("username", "?"), item.get("ok")), token)
+        log("setup", "index=%s ok=%s" % (index, item.get("ok")), token)
     return {"ok": all(i.get("ok") for i in out), "bots": out}
 
 
@@ -550,23 +566,22 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/health", "/healthz", "/ping"):
             with STATS_LOCK:
                 stats = dict(STATS)
+            # Public, so it carries no names, no handles and no text.
             with IDENTITY_LOCK:
-                bots = [{"username": v["username"], "id": v["id"]} for v in IDENTITY.values()]
+                bots_seen = len(IDENTITY)
             self._json(200, {
                 "ok": True,
                 "service": "aiarmy-fleet",
                 "tokens": len(BOT_TOKENS),
-                "group": ALLOWED_GROUP_ID,
+                "bots_seen": bots_seen,
                 "backend": BACKEND_MODE,
-                "public_url": PUBLIC_URL or None,
-                "bots_seen": bots,
                 "stats": stats,
                 "uptime_s": int(time.time() - BOOT),
             })
             return
         if path in ("/setup", "/unset"):
             key = (query.get("key") or [""])[0]
-            if ADMIN_KEY and key != ADMIN_KEY:
+            if not ADMIN_KEY or key != ADMIN_KEY:
                 self._json(403, {"ok": False, "error": "bad key"})
                 return
             if path == "/setup":
@@ -591,7 +606,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/cleanup":
             key = (query.get("key") or [""])[0]
-            if ADMIN_KEY and key != ADMIN_KEY:
+            if not ADMIN_KEY or key != ADMIN_KEY:
                 self._json(403, {"ok": False, "error": "bad key"})
                 return
             with SENT_LOCK:
@@ -607,6 +622,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "deleted": removed})
             return
         if path == "/log":
+            key = (query.get("key") or [""])[0]
+            if not ADMIN_KEY or key != ADMIN_KEY:
+                self._json(403, {"ok": False, "error": "bad key"})
+                return
             with LOG_LOCK:
                 self._json(200, {"recent": list(RECENT)})
             return
@@ -616,10 +635,17 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
-        if WEBHOOK_SECRET:
-            if self.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
-                self._json(403, {"ok": False})
-                return
+        # Fail closed: without a configured secret every webhook call is
+        # refused, because /tg/<index> would otherwise let anyone post fake
+        # updates into the fleet.
+        if not WEBHOOK_SECRET:
+            log("webhook-reject", "no_secret_configured")
+            self._json(403, {"ok": False, "error": "webhook secret not configured"})
+            return
+        given = self.headers.get("X-Telegram-Bot-Api-Secret-Token") or ""
+        if not hmac.compare_digest(given, WEBHOOK_SECRET):
+            self._json(403, {"ok": False, "error": "bad secret token"})
+            return
         if not parsed.path.startswith("/tg/"):
             self._json(404, {"ok": False})
             return
@@ -649,7 +675,7 @@ def main():
         time.sleep(2)
         if BOT_TOKENS and PUBLIC_URL:
             result = register_webhooks()
-            log("boot", "webhook registration ok=%s" % result.get("ok"))
+            log("boot", "webhooks ok=%s secret=%s" % (result.get("ok"), bool(WEBHOOK_SECRET)))
     threading.Thread(target=boot, daemon=True).start()
     server.serve_forever()
 
