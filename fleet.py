@@ -98,7 +98,7 @@ PUBLIC_URL = (env("PUBLIC_URL") or env("RENDER_EXTERNAL_URL")).rstrip("/")
 ADMIN_KEY = env("ADMIN_KEY")
 WEBHOOK_SECRET = env("WEBHOOK_SECRET")
 MAX_REPLY = 3500
-AIARMY_TIMEOUT = int(env("AIARMY_TIMEOUT", "15"))
+AIARMY_TIMEOUT = int(env("AIARMY_TIMEOUT", "8"))
 GEMINI_TIMEOUT = int(env("GEMINI_TIMEOUT", "20"))
 OPENROUTER_TIMEOUT = int(env("OPENROUTER_TIMEOUT", "25"))
 
@@ -252,7 +252,7 @@ def ask_openrouter(prompt):
 
 def think(prompt):
     """Return a reply string, or raise."""
-    order = ["aiarmy", "gemini", "openrouter"] if BACKEND_MODE == "auto" else [BACKEND_MODE]
+    order = ["openrouter", "aiarmy", "gemini"] if BACKEND_MODE == "auto" else [BACKEND_MODE]
     errors = []
     for backend in order:
         try:
