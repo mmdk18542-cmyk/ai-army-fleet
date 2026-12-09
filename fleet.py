@@ -96,6 +96,8 @@ OPENROUTER_MODELS = split_list(env("OPENROUTER_MODELS", "meta/muse-ember-1.1:fre
 GEMINI_BASE = env("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
 PUBLIC_URL = (env("PUBLIC_URL") or env("RENDER_EXTERNAL_URL")).rstrip("/")
 ADMIN_KEY = env("ADMIN_KEY")
+# Read-only key: unlocks /feed only, never /cleanup, /setup or /unset.
+FEED_KEY = env("FEED_KEY")
 WEBHOOK_SECRET = env("WEBHOOK_SECRET")
 MAX_REPLY = 3500
 AIARMY_TIMEOUT = int(env("AIARMY_TIMEOUT", "5"))
@@ -510,7 +512,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/feed":
             key = (query.get("key") or [""])[0]
-            if ADMIN_KEY and key != ADMIN_KEY:
+            allowed = bool(FEED_KEY and key == FEED_KEY) or bool(ADMIN_KEY and key == ADMIN_KEY)
+            if not allowed:
                 self._json(403, {"ok": False, "error": "bad key"})
                 return
             try:
