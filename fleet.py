@@ -115,15 +115,20 @@ MAX_MEDIA = int(env("MAX_MEDIA_BYTES", str(18 * 1024 * 1024)))
 MEDIA_ACK = ("وصلني الملف. ابعتهولي في الشات الخاص هنا، "
              "عشان الملف نفسه مش بيوصل للي شغال عليه.")
 MEDIA_PROMPT = (
-    "انت مخرج ومونتير مصري شاطر. العضو %s بعت الملف ده في جروب شغل.\n"
-    "لو الملف فيديو: فككه لشوت ليست مرقمة، كل شوت في سطر واحد بالشكل ده:\n"
-    "الشوت 1 | من 0.0 لـ 1.2 ث | المدة 1.2 ث | كادر واسع | كاميرا ثابتة | "
-    "مفيش نص على الشاشة | الصوت: وصف قصير | الانتقال: قطع مباشر\n"
+    "انت مخرج ومونتير مصري شاطر، بتفكك فيديوهات للشغل. العضو %s بعت الملف ده في جروب شغل.\n"
+    "%s"
+    "لو الملف فيديو: اطلع شوت ليست مرقمة. قواعد لازم تلتزم بيها:\n"
+    "- الوقت بالثواني برقم عشري واحد بس، زي 1.4.\n"
+    "- كل شوت يبدأ من الرقم اللي الشوت اللي قبله انتهى عنده، مفيش فراغ ولا تداخل.\n"
+    "- أول شوت يبدأ من 0.0، وآخر شوت ينتهي عند مدة الفيديو.\n"
+    "- قسّم على كل تغيير حقيقي في الكادر أو الحركة أو الموضوع، ومتقلش عن شوت لكل 1.5 ثانية.\n"
+    "- لو الفيديو لقطة واحدة متصلة، قول كده صريح وقسّمها حسب تغيّر الكادر أو الحركة.\n"
+    "كل شوت في سطر واحد بالشكل ده بالظبط:\n"
+    "الشوت 1 | 0.0 لـ 1.2 ث | كادر واسع | كاميرا ثابتة | مفيش نص على الشاشة | "
+    "الصوت: وصف قصير | الانتقال: قطع مباشر\n"
     "وبعد الشوت ليست اكتب سطرين بس: الإيقاع العام، والانتقالات اللي اتستخدمت.\n"
-    "لو الملف صورة: اكتب وصف تفصيلي للمشهد، الكادر والإضاءة والألوان والعناصر "
-    "وأي نص موجود في الصورة.\n"
-    "اكتب بالمصري، من غير مقدمات ولا اعتذارات. لو حاجة مش واضحة قول إنها مش "
-    "واضحة بدل ما تخترعها."
+    "لو الملف صورة: اكتب وصف تفصيلي للمشهد، الكادر والإضاءة والألوان والعناصر وأي نص موجود.\n"
+    "اكتب بالمصري، من غير مقدمات. لو حاجة مش واضحة قول إنها مش واضحة بدل ما تخترعها."
 )
 
 print("fleet: %d token(s), backend=%s, group=%s, public=%s"
@@ -427,6 +432,16 @@ def fetch_media(token, message):
     return data, mime, kind
 
 
+def media_hint(message):
+    """A duration line for the prompt, when Telegram tells us one."""
+    obj = (message.get("video") or message.get("video_note")
+           or message.get("animation") or {})
+    dur = obj.get("duration")
+    if dur:
+        return "مدة الفيديو حوالي %s ثانية.\n" % dur
+    return ""
+
+
 def ask_gemini_media(prompt, data, mime):
     """Send a file to Gemini and get text back."""
     if not GEMINI_KEYS:
@@ -531,7 +546,7 @@ def handle_message(token, update):
             data, mime, kind = fetch_media(token, message)
             if not data:
                 raise RuntimeError("no_media_bytes")
-            ask = MEDIA_PROMPT % name
+            ask = MEDIA_PROMPT % (name, media_hint(message))
             if text_raw:
                 ask += "\nكلام العضو مع الملف: %s" % text_raw[:500]
             reply = ask_gemini_media(ask, data, mime)
@@ -737,7 +752,11 @@ class Handler(BaseHTTPRequestHandler):
                     data = resp.read(MAX_MEDIA + 1)
                 if len(data) > MAX_MEDIA:
                     raise RuntimeError("file_too_big")
-                text = ask_gemini_media(MEDIA_PROMPT % "Mo", data, mime)
+                hint = ""
+                secs = (query.get("duration") or [""])[0]
+                if secs:
+                    hint = "مدة الفيديو حوالي %s ثانية.\n" % secs
+                text = ask_gemini_media(MEDIA_PROMPT % ("Mo", hint), data, mime)
                 self._json(200, {"ok": True, "bytes": len(data), "text": text})
             except Exception as exc:
                 log("analyze-fail", type(exc).__name__)
