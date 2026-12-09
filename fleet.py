@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""AI ARMY fleet runner.
+
+One small service that runs a whole Telegram bot fleet.
+
+Telegram delivers each bot's updates to /tg/<index> (webhook mode). The
+handler answers instantly and does the thinking in a background thread, so a
+cold-started free instance never makes Telegram retry and never double-replies.
+
+Brains, in order:
+  1. AI ARMY  POST {AIARMY_URL}/api/chat  -> {"reply": "..."}
+  2. Gemini   rotating over GEMINI_API_KEYS
+  3. a short Arabic apology
+
+Endpoints
+  GET  /                 tiny status page
+  GET  /health           JSON status for uptime checks
+  GET  /setup?key=K      (re)register webhooks for every token
+  GET  /unset?key=K      remove webhooks (keeps the service idle)
+  POST /tg/<index>       Telegram webhook for bot <index>
+
+Environment
+  BOT_TOKENS        comma / semicolon / newline separated bot tokens (required)
+  ALLOWED_GROUP_ID  group where the fleet answers (required for group replies)
+  ALLOWED_USER_ID   extra private chat allowed to talk to the bots
+  GROUP_REPLY_MODE  mention (default) | all
+  BACKEND_MODE      auto (default) | aiarmy | local
+  AIARMY_URL        base URL of the AI ARMY API
+  AIARMY_AGENT_ID   agent id used for /api/chat (default 1)
+  GEMINI_API_KEYS   fallback keys, comma separated
+  GEMINI_MODEL      default gemini-2.0-flash
+  PUBLIC_URL        overrides RENDER_EXTERNAL_URL for webhook registration
+  ADMIN_KEY         required by /setup and /unset
+  WEBHOOK_SECRET    optional shared secret sent with every webhook
+"""
+
+import json
+import os
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TELEGRAM_API = "https://api.telegram.org"
+BOOT = time.time()
+
+
+# --------------------------------------------------------------------- config
+def env(name, default=""):
+    value = os.environ.get(name)
+    return default if value is None else value.strip()
+
+
+def split_list(raw):
+    out = []
+    for chunk in raw.replace(";", ",").replace("\n", ",").split(","):
+        item = chunk.strip().strip('"').strip("'")
+        if item and item not in out:
+            out.append(item)
+    return out
+
+
+BOT_TOKENS = split_list(env("BOT_TOKENS") or env("TELEGRAM_BOT_TOKEN"))
+ALLOWED_GROUP_ID = env("ALLOWED_GROUP_ID")
+ALLOWED_USER_ID = env("ALLOWED_USER_ID")
+GROUP_REPLY_MODE = env("GROUP_REPLY_MODE", "mention").lower()
+BACKEND_MODE = env("BACKEND_MODE", "auto").lower()
+AIARMY_URL = env("AIARMY_URL", "https://ai-army-3d-api.onrender.com").rstrip("/")
+AIARMY_AGENT_ID = env("AIARMY_AGENT_ID", "1")
+GEMINI_KEYS = split_list(env("GEMINI_API_KEYS"))
+GEMINI_MODEL = env("GEMINI_MODEL", "gemini-2.0-flash")
+GEMINI_BASE = env("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+PUBLIC_URL = (env("PUBLIC_URL") or env("RENDER_EXTERNAL_URL")).rstrip("/")
+ADMIN_KEY = env("ADMIN_KEY")
+WEBHOOK_SECRET = env("WEBHOOK_SECRET")
+MAX_REPLY = 3500
+AIARMY_TIMEOUT = int(env("AIARMY_TIMEOUT", "30"))
+GEMINI_TIMEOUT = int(env("GEMINI_TIMEOUT", "30"))
+
+print("fleet: %d token(s), backend=%s, group=%s, public=%s"
+      % (len(BOT_TOKENS), BACKEND_MODE, ALLOWED_GROUP_ID, PUBLIC_URL or "unset"),
+      flush=True)
+
+
+def mask(token):
+    """Never log a whole token."""
+    if not token:
+        return "****"
+    tail = token.split(":")[-1]
+    return "****" + tail[-4:]
+
+
+# -------------------------------------------------------------------- logging
+LOG_LOCK = threading.Lock()
+RECENT = deque(maxlen=60)
+
+
+def log(kind, text, token=None):
+    stamp = time.strftime("%H:%M:%S")
+    who = " [%s]" % mask(token) if token else ""
+    line = "%s %s%s %s" % (stamp, kind, who, text)
+    print(line, flush=True)
+    with LOG_LOCK:
+        RECENT.append({"t": stamp, "kind": kind, "bot": mask(token) if token else "", "text": text[:400]})
+
+
+# ------------------------------------------------------------------- telegram
+class TelegramError(Exception):
+    pass
+
+
+def api_call(token, method, timeout=30, **params):
+    url = "%s/bot%s/%s" % (TELEGRAM_API, token, method)
+    data = json.dumps(params).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")[:300]
+        raise TelegramError("%s -> HTTP %s %s" % (method, exc.code, body))
+    except Exception as exc:
+        raise TelegramError("%s -> %s" % (method, exc))
+    if not payload.get("ok"):
+        raise TelegramError("%s -> %s" % (method, payload.get("description")))
+    return payload.get("result")
+
+
+IDENTITY = {}
+IDENTITY_LOCK = threading.Lock()
+
+
+def identity(token):
+    with IDENTITY_LOCK:
+        known = IDENTITY.get(token)
+    if known:
+        return known
+    me = api_call(token, "getMe")
+    known = {
+        "id": me.get("id"),
+        "username": (me.get("username") or "").lower(),
+        "first_name": me.get("first_name") or "",
+        "is_bot": bool(me.get("is_bot")),
+    }
+    with IDENTITY_LOCK:
+        IDENTITY[token] = known
+    return known
+
+
+# --------------------------------------------------------------------- brains
+def post_json(url, body, headers=None, timeout=30):
+    data = json.dumps(body).encode("utf-8")
+    head = {"Content-Type": "application/json"}
+    head.update(headers or {})
+    req = urllib.request.Request(url, data=data, headers=head)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def ask_aiarmy(prompt):
+    payload = post_json("%s/api/chat" % AIARMY_URL,
+                        {"message": prompt, "agent_id": int(AIARMY_AGENT_ID)},
+                        timeout=AIARMY_TIMEOUT)
+    reply = (payload.get("reply") or "").strip()
+    if not reply:
+        raise RuntimeError("aiarmy returned no reply")
+    return reply
+
+
+GEMINI_LOCK = threading.Lock()
+GEMINI_NEXT = {"i": 0}
+
+
+def ask_gemini(prompt):
+    if not GEMINI_KEYS:
+        raise RuntimeError("no gemini keys")
+    errors = []
+    with GEMINI_LOCK:
+        start = GEMINI_NEXT["i"]
+    for step in range(len(GEMINI_KEYS)):
+        idx = (start + step) % len(GEMINI_KEYS)
+        key = GEMINI_KEYS[idx]
+        url = "%s/models/%s:generateContent?key=%s" % (GEMINI_BASE, GEMINI_MODEL, urllib.parse.quote(key))
+        body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+        try:
+            payload = post_json(url, body, timeout=GEMINI_TIMEOUT)
+            candidates = payload.get("candidates") or []
+            if not candidates:
+                raise RuntimeError("no candidates")
+            parts = (candidates[0].get("content") or {}).get("parts") or []
+            text = "".join(p.get("text", "") for p in parts).strip()
+            if not text:
+                raise RuntimeError("empty text")
+            with GEMINI_LOCK:
+                GEMINI_NEXT["i"] = (idx + 1) % len(GEMINI_KEYS)
+            return text
+        except Exception as exc:
+            errors.append("key%d: %s" % (idx, str(exc)[:120]))
+            continue
+    raise RuntimeError("; ".join(errors) or "gemini failed")
+
+
+def think(prompt):
+    """Return a reply string, or raise."""
+    order = ["aiarmy", "gemini"] if BACKEND_MODE == "auto" else [BACKEND_MODE]
+    errors = []
+    for backend in order:
+        try:
+            if backend == "aiarmy":
+                return ask_aiarmy(prompt)
+            if backend in ("gemini", "local"):
+                return ask_gemini(prompt)
+        except Exception as exc:
+            errors.append("%s: %s" % (backend, str(exc)[:160]))
+            log("brain-fail", "%s failed: %s" % (backend, str(exc)[:160]))
+    raise RuntimeError(" | ".join(errors) or "no backend")
+
+
+# -------------------------------------------------------------------- routing
+SEEN = deque(maxlen=2000)
+SEEN_LOCK = threading.Lock()
+STATS = {"updates": 0, "replies": 0, "ignored": 0, "errors": 0, "last_reply_at": None}
+STATS_LOCK = threading.Lock()
+
+
+def bump(name, **extra):
+    with STATS_LOCK:
+        STATS[name] = STATS.get(name, 0) + 1
+        STATS.update(extra)
+
+
+def first_seen(update_id):
+    with SEEN_LOCK:
+        if update_id in SEEN:
+            return False
+        SEEN.append(update_id)
+        return True
+
+
+def addressed_to(me, message):
+    """Is this group message aimed at this bot?"""
+    if GROUP_REPLY_MODE == "all":
+        return True
+    text = (message.get("text") or message.get("caption") or "").lower()
+    username = me["username"]
+    if username and ("@" + username) in text:
+        return True
+    reply = message.get("reply_to_message") or {}
+    author = reply.get("from") or {}
+    if author.get("id") == me["id"]:
+        return True
+    return False
+
+
+def clean_prompt(message, me):
+    text = message.get("text") or message.get("caption") or ""
+    if me["username"]:
+        text = text.replace("@" + me["username"], "")
+        text = text.replace("@" + me["username"].capitalize(), "")
+    text = text.strip()
+    if text.startswith("/"):
+        parts = text.split(None, 1)
+        head = parts[0].split("@")[0]
+        text = (parts[1] if len(parts) > 1 else head.lstrip("/")).strip()
+    return text
+
+
+def handle_message(token, update):
+    me = identity(token)
+    message = update.get("message") or update.get("edited_message") or {}
+    chat = message.get("chat") or {}
+    sender = message.get("from") or {}
+    chat_id = chat.get("id")
+    chat_type = chat.get("type")
+
+    if sender.get("is_bot"):
+        return bump("ignored")
+    if sender.get("id") == me["id"]:
+        return bump("ignored")
+
+    if chat_type in ("group", "supergroup"):
+        if not ALLOWED_GROUP_ID:
+            log("ignore", "ALLOWED_GROUP_ID is not set", token)
+            return bump("ignored")
+        if str(chat_id) != str(ALLOWED_GROUP_ID):
+            log("ignore", "group %s is not the allowed group" % chat_id, token)
+            return bump("ignored")
+        if not addressed_to(me, message):
+            return bump("ignored")
+    elif chat_type == "private":
+        if ALLOWED_USER_ID and str(sender.get("id")) != ALLOWED_USER_ID:
+            return bump("ignored")
+    else:
+        return bump("ignored")
+
+    prompt = clean_prompt(message, me)
+    if not prompt:
+        prompt = "سلّم على الجروب في سطر واحد."
+    name = sender.get("first_name") or "عضو"
+    full_prompt = ("رسالة من %s في جروب «My army»: %s" % (name, prompt))
+
+    try:
+        api_call(token, "sendChatAction", chat_id=chat_id, action="typing", timeout=15)
+    except TelegramError:
+        pass
+
+    try:
+        reply = think(full_prompt)
+    except Exception as exc:
+        log("think-fail", str(exc)[:300], token)
+        bump("errors")
+        reply = "معلش، الدماغ مش راضية ترد دلوقتي. جرّب تاني بعد شوية."
+
+    reply = reply.strip()[:MAX_REPLY]
+    try:
+        api_call(token, "sendMessage", chat_id=chat_id, text=reply,
+                 reply_to_message_id=message.get("message_id"),
+                 allow_sending_without_reply=True, timeout=30)
+        bump("replies", last_reply_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        log("replied", "to %s: %s" % (name, reply[:120]), token)
+    except TelegramError as exc:
+        log("send-fail", str(exc)[:300], token)
+        bump("errors")
+
+
+def process(token, update):
+    try:
+        bump("updates")
+        if not first_seen(update.get("update_id")):
+            return
+        handle_message(token, update)
+    except Exception:
+        bump("errors")
+        log("crash", traceback.format_exc()[-500:], token)
+
+
+# -------------------------------------------------------------------- webhooks
+def webhook_url(index):
+    return "%s/tg/%d" % (PUBLIC_URL, index)
+
+
+def register_webhooks():
+    if not PUBLIC_URL:
+        return {"ok": False, "error": "PUBLIC_URL / RENDER_EXTERNAL_URL is not set"}
+    out = []
+    for index, token in enumerate(BOT_TOKENS):
+        item = {"index": index}
+        try:
+            me = identity(token)
+            item["username"] = me["username"]
+            params = {"url": webhook_url(index), "drop_pending_updates": True,
+                      "allowed_updates": ["message", "edited_message"]}
+            if WEBHOOK_SECRET:
+                params["secret_token"] = WEBHOOK_SECRET
+            api_call(token, "setWebhook", **params)
+            item["webhook"] = webhook_url(index)
+            item["ok"] = True
+        except Exception as exc:
+            item["ok"] = False
+            item["error"] = str(exc)[:200]
+        out.append(item)
+        log("setup", "%s -> %s" % (item.get("username", "?"), item.get("ok")), token)
+    return {"ok": all(i.get("ok") for i in out), "bots": out}
+
+
+def remove_webhooks():
+    out = []
+    for token in BOT_TOKENS:
+        item = {}
+        try:
+            me = identity(token)
+            item["username"] = me["username"]
+            api_call(token, "deleteWebhook", drop_pending_updates=False)
+            item["ok"] = True
+        except Exception as exc:
+            item["ok"] = False
+            item["error"] = str(exc)[:200]
+        out.append(item)
+    return {"ok": True, "bots": out}
+
+
+# ---------------------------------------------------------------------- http
+class Handler(BaseHTTPRequestHandler):
+    server_version = "aiarmy-fleet"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        raw = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except Exception:
+            pass
+
+    def _json(self, code, obj):
+        self._send(code, json.dumps(obj, ensure_ascii=False))
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+        if path in ("/", "/health", "/healthz", "/ping"):
+            with STATS_LOCK:
+                stats = dict(STATS)
+            with IDENTITY_LOCK:
+                bots = [{"username": v["username"], "id": v["id"]} for v in IDENTITY.values()]
+            self._json(200, {
+                "ok": True,
+                "service": "aiarmy-fleet",
+                "tokens": len(BOT_TOKENS),
+                "group": ALLOWED_GROUP_ID,
+                "backend": BACKEND_MODE,
+                "public_url": PUBLIC_URL or None,
+                "bots_seen": bots,
+                "stats": stats,
+                "uptime_s": int(time.time() - BOOT),
+            })
+            return
+        if path in ("/setup", "/unset"):
+            key = (query.get("key") or [""])[0]
+            if ADMIN_KEY and key != ADMIN_KEY:
+                self._json(403, {"ok": False, "error": "bad key"})
+                return
+            self._json(200, register_webhooks() if path == "/setup" else remove_webhooks())
+            return
+        if path == "/log":
+            with LOG_LOCK:
+                self._json(200, {"recent": list(RECENT)})
+            return
+        self._json(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        if WEBHOOK_SECRET:
+            if self.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
+                self._json(403, {"ok": False})
+                return
+        if not parsed.path.startswith("/tg/"):
+            self._json(404, {"ok": False})
+            return
+        try:
+            index = int(parsed.path.rsplit("/", 1)[-1])
+            token = BOT_TOKENS[index]
+        except (ValueError, IndexError):
+            self._json(404, {"ok": False, "error": "no such bot"})
+            return
+        # Acknowledge first: Telegram must not retry because a brain is slow.
+        self._json(200, {"ok": True})
+        try:
+            update = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return
+        threading.Thread(target=process, args=(token, update), daemon=True).start()
+
+
+def main():
+    port = int(env("PORT", "10000"))
+    if not BOT_TOKENS:
+        print("fleet: BOT_TOKENS is empty, nothing to run", flush=True)
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    print("fleet: listening on %d" % port, flush=True)
+
+    def boot():
+        time.sleep(2)
+        if BOT_TOKENS and PUBLIC_URL:
+            result = register_webhooks()
+            log("boot", "webhook registration ok=%s" % result.get("ok"))
+    threading.Thread(target=boot, daemon=True).start()
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
