@@ -38,6 +38,7 @@ import base64
 import hmac
 import json
 import os
+import re
 import threading
 import time
 import traceback
@@ -373,6 +374,39 @@ def addressed_to(me, message):
     return False
 
 
+VIDEO_LIMIT_REPLY = (
+    "أقدر أكتب لك البرومبت وخطة الفيديو بالتفصيل، لكن ماقدرش أطلّع فيديو ولا ملف MP4 "
+    "من هنا. الرندر نفسه بيحصل على Muse بحساب Mo."
+)
+
+# Words that name a video as a thing to produce, and words that turn a sentence
+# into a request for one. Both have to be there, so talking about a video that
+# already exists ("الفيديو اللي بعته حلو") is left to the normal brain.
+VIDEO_NOUNS = ("فيديو", "فيديوهات", "فديو", "موڤي", "موفي", "كليب", "mp4", "video", "clip")
+VIDEO_ASKS = ("اعمل", "إعمل", "أعمل", "اعملي", "طلع", "طلّع", "أطلع", "اطلع", "انشئ", "أنشئ",
+              "انشي", "ولد", "رندر", "صمم", "جهز", "جهّز", "ارسل", "أرسل", "ابعت", "نزّل",
+              "حمّل", "export", "generate", "make", "create", "send", "render", "deliver",
+              "عايز", "عاوز", "محتاج", "ممكن", "مطلوب")
+# Asking for the prompt or the plan is a request the bot can actually serve, so
+# those messages stay with the brain.
+VIDEO_DOCS = ("برومبت", "بروبت", "prompt", "خطة", "سيناريو", "سكريبت", "script", "shot list")
+VIDEO_SECONDS = re.compile(r"\d+\s*(ثاني|ثواني|ثانية|sec)", re.I)
+
+
+def wants_video(text):
+    """Is this message asking for a video to be made or handed over?"""
+    t = (text or "").lower()
+    if not t:
+        return False
+    if not any(word in t for word in VIDEO_NOUNS):
+        return False
+    if any(word in t for word in VIDEO_DOCS):
+        return False
+    if any(word in t for word in VIDEO_ASKS):
+        return True
+    return bool(VIDEO_SECONDS.search(t))
+
+
 def clean_prompt(message, me):
     text = message.get("text") or message.get("caption") or ""
     if me["username"]:
@@ -551,6 +585,13 @@ def handle_message(token, update):
     who = me["first_name"] or me["username"] or "بوت"
     is_lead = bool(LEAD_BOT and me["username"] == LEAD_BOT)
     text_raw = (message.get("text") or message.get("caption") or "").strip()
+
+    # A video request gets one honest answer instead of a brain that promises a
+    # render it has no way to do. Fixed text, no ETA, no "on it", no file.
+    if wants_video(text_raw):
+        log("video-limit", "msg=%s" % message.get("message_id"), token)
+        return send_reply(token, chat_id, message, name, VIDEO_LIMIT_REPLY,
+                          kind="replied-video-limit")
 
     # A file with no caption used to fall through to a greeting, so a video sent
     # with no text got silence. Now the lead actually opens the file and answers
