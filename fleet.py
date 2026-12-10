@@ -516,7 +516,17 @@ def handle_message(token, update):
                 })
 
     if sender.get("is_bot"):
-        return bump("ignored")
+        # One exception, so the lead can hand a job to a single soldier: a
+        # message from the lead that @mentions exactly one other fleet bot is
+        # delivered to that bot. Every other bot message is dropped, and a
+        # soldier's own reply is a bot message too, so the fleet cannot loop.
+        lead_ok = bool(LEAD_BOT) and (sender.get("username") or "").lower() == LEAD_BOT
+        text_low = (message.get("text") or message.get("caption") or "").lower()
+        mine = ("@" + (me["username"] or "").lower())
+        if not (lead_ok and mine and mine in text_low):
+            return bump("ignored")
+        if not other_fleet_bot_addressed(me, text_low):
+            return bump("ignored")
     if sender.get("id") == me["id"]:
         return bump("ignored")
 
