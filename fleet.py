@@ -523,9 +523,11 @@ def handle_message(token, update):
         lead_ok = bool(LEAD_BOT) and (sender.get("username") or "").lower() == LEAD_BOT
         text_low = (message.get("text") or message.get("caption") or "").lower()
         mine = ("@" + (me["username"] or "").lower())
+        # Delivered only when the lead names this bot and names no other
+        # fleet bot, so one command reaches exactly one soldier.
         if not (lead_ok and mine and mine in text_low):
             return bump("ignored")
-        if not other_fleet_bot_addressed(me, text_low):
+        if other_fleet_bot_addressed(me, text_low):
             return bump("ignored")
     if sender.get("id") == me["id"]:
         return bump("ignored")
