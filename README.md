@@ -53,6 +53,23 @@ its own messages, or when the text starts with a command addressed to it
 (`/start@username`). `GROUP_REPLY_MODE=all` makes every bot answer everything,
 which is usually not what you want. Messages from other bots are ignored.
 
+### Videos
+
+Asking for a video, asking where the videos are ("فين الفيديوهات"), and
+complaining that they are late ("اخرتوا", "اتأخرتوا", "مفيش فيديوهات") all get
+one fixed answer from `video_status_reply`: the render state. The fleet cannot
+render, so with no render job record the answer says plainly that no render has
+started and that rendering happens on Muse under Mo's account. An ETA appears
+only when a record in `RENDER_JOBS` carries one, so the bot never promises a
+video nobody is making. A request for the prompt, the plan or the shot list
+stays with the brain, and so does a message that only mentions a video in
+passing.
+
+`GET /health` reports `video_guard`, so a deploy of this guard can be confirmed
+without posting a test message into the group.
+
+Tests are offline (no token, no network): `python3 -m unittest -v test_fleet`.
+
 ## Run locally
 
 ```
