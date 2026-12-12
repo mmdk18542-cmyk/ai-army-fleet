@@ -379,32 +379,138 @@ VIDEO_LIMIT_REPLY = (
     "من هنا. الرندر نفسه بيحصل على Muse بحساب Mo."
 )
 
+# A question about where the videos are ("فين الفيديوهات") and a complaint that
+# they are late or missing ("اخرتوا", "مفيش فيديوهات") are the same thing as a
+# request for one: they must get the render state, not a free-form reply that can
+# promise a video nobody is making.
+VIDEO_NO_RENDER_REPLY = (
+    "مفيش رندر بدأ ومفيش فيديو جاهز من ناحيتي. أنا بكتب البرومبت وخطة الفيديو، "
+    "لكن الرندر نفسه بيحصل على Muse بحساب Mo، وأنا ماعنديش وصول للملف ولا بقدر أطلّع MP4. "
+    "لو عايز برومبت أو شوت ليست جاهزة، قولي وأنا أعملها."
+)
+
+
+def normalize_ar(text):
+    """Lower-case and flatten Arabic spelling, so one word list matches every form.
+
+    Egyptian Arabic is typed with hamza, without hamza, with ة or ه, with ى or ي,
+    with or without tashkeel. The pattern lists below are written in this
+    normalized spelling, so they only have to be written once.
+    """
+    t = (text or "").lower()
+    t = t.replace("\u0640", "")  # tatweel
+    t = re.sub(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed]", "", t)  # tashkeel
+    for src, dst in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ٱ", "ا"),
+                     ("ى", "ي"), ("ة", "ه"), ("ؤ", "و"), ("ئ", "ي"),
+                     ("؟", "?"), ("،", ",")):
+        t = t.replace(src, dst)
+    return t
+
+
 # Words that name a video as a thing to produce, and words that turn a sentence
 # into a request for one. Both have to be there, so talking about a video that
 # already exists ("الفيديو اللي بعته حلو") is left to the normal brain.
-VIDEO_NOUNS = ("فيديو", "فيديوهات", "فديو", "موڤي", "موفي", "كليب", "mp4", "video", "clip")
-VIDEO_ASKS = ("اعمل", "إعمل", "أعمل", "اعملي", "طلع", "طلّع", "أطلع", "اطلع", "انشئ", "أنشئ",
-              "انشي", "ولد", "رندر", "صمم", "جهز", "جهّز", "ارسل", "أرسل", "ابعت", "نزّل",
-              "حمّل", "export", "generate", "make", "create", "send", "render", "deliver",
-              "عايز", "عاوز", "محتاج", "ممكن", "مطلوب")
+VIDEO_NOUNS = tuple(normalize_ar(w) for w in (
+    "فيديو", "فيديوهات", "فديو", "موڤي", "موفي", "كليب", "mp4", "video", "clip"))
+VIDEO_ASKS = tuple(normalize_ar(w) for w in (
+    "اعمل", "إعمل", "أعمل", "اعملي", "طلع", "طلّع", "أطلع", "اطلع", "انشئ", "أنشئ",
+    "انشي", "ولد", "رندر", "صمم", "جهز", "جهّز", "ارسل", "أرسل", "ابعت", "نزّل",
+    "حمّل", "export", "generate", "make", "create", "send", "render", "deliver",
+    "عايز", "عاوز", "محتاج", "ممكن", "مطلوب"))
 # Asking for the prompt or the plan is a request the bot can actually serve, so
 # those messages stay with the brain.
-VIDEO_DOCS = ("برومبت", "بروبت", "prompt", "خطة", "سيناريو", "سكريبت", "script", "shot list")
+VIDEO_DOCS = tuple(normalize_ar(w) for w in (
+    "برومبت", "بروبت", "prompt", "خطة", "سيناريو", "سكريبت", "script", "shot list"))
 VIDEO_SECONDS = re.compile(r"\d+\s*(ثاني|ثواني|ثانية|sec)", re.I)
+
+# "you are late" with no video word at all. In this group the standing subject
+# is the videos, and the honest render state is the right answer to it.
+VIDEO_LATE_WORDS = tuple(normalize_ar(w) for w in (
+    "اخرتوا", "اخرتو", "اتاخرتوا", "اتاخرتو", "اتاخرتم", "اتاخرنا",
+    "متاخرين", "متاخر"))
+
+# Status questions and complaints. Every pattern keeps a video noun next to the
+# marker that asks about it, so "الفيديو اللي بعته حلو" or "شوفت الفيديو ده؟"
+# stay with the brain instead of being answered with a render report.
+# Written in normalize_ar() spelling: no hamza, ه not ة, ي not ى.
+_VIDEO_NOUN_RE = r"(?:فيديوهات|فيديوهاتنا|فيديوهاتكو|فيديو|فديو|كليب|موفي|موڤي|mp4)"
+VIDEO_STATUS_PATTERNS = tuple(re.compile(p) for p in (
+    r"(?:فين|وين)\s+(?:ال|ه)?" + _VIDEO_NOUN_RE,
+    _VIDEO_NOUN_RE + r"\s*(?:فين|وين)",
+    r"(?:مفيش|مافيش|مش\s+في|لسه\s+مفيش|لسا\s+مفيش)\s*(?:ولا\s*)?" + _VIDEO_NOUN_RE,
+    _VIDEO_NOUN_RE + r"\s+(?:مش|لسه|لسا)\s+(?:نازل|نازله|واصل|وصل|جاهز|جاهزه|خلص|خلصت)",
+    r"(?:مش|لسه|لسا)\s+(?:نازل|واصل|جاهز|خلص)\w*\s+" + _VIDEO_NOUN_RE,
+    r"(?:امتي|هتنزل|هتخلص|هيخلص|هيجهز|هيجي)\s+(?:ال)?" + _VIDEO_NOUN_RE,
+    _VIDEO_NOUN_RE + r"\s*(?:امتي|هتنزل|هتخلص|هيخلص)",
+    r"(?:نزلتوا|نزلتو|خلصتوا|خلصتو|جهزتوا|جهزتو|بعتتوا|بعتتو|عملتوا|عملتو)\s+(?:ال)?"
+    + _VIDEO_NOUN_RE,
+    r"(?:وصل|واصل|نزل|نازل|جاهز)\s+(?:ال)?" + _VIDEO_NOUN_RE + r"\s*\?",
+    _VIDEO_NOUN_RE + r"\s+(?:وصل|وصلت|نزل|نزلت|جاهز|جاهزه|خلص|خلصت)\s*\?",
+    r"(?:مستني|مستنيين|منتظر|منتظرين)\s+(?:ال)?" + _VIDEO_NOUN_RE,
+))
+
+# A render only exists when a real renderer records one here:
+# chat_id -> {"state": "...", "eta": "..."}. Nothing in this service can start
+# a render, so this stays empty, and the honest answer never invents a job that
+# is not in it.
+RENDER_JOBS = {}
+RENDER_JOBS_LOCK = threading.Lock()
+# Bumped when the video guard changes, so a deploy of it can be confirmed from
+# /health instead of by posting a test message into the group.
+VIDEO_GUARD = "video-status-v2"
+
+
+def active_render_job(chat_id):
+    """The render record for this chat, or None when no render was ever started."""
+    with RENDER_JOBS_LOCK:
+        job = RENDER_JOBS.get(str(chat_id))
+    return dict(job) if job else None
+
+
+def video_status_reply(chat_id):
+    """Answer "where are the videos" with the render state, nothing more.
+
+    With no job record it says plainly that no render has started and that the
+    render happens on Muse under Mo's account. An ETA appears only when the
+    record itself carries one, so the reply can never promise a video that no
+    renderer is making.
+    """
+    job = active_render_job(chat_id)
+    if not job:
+        return VIDEO_NO_RENDER_REPLY
+    bits = ["في شغل متسجل عندي: %s." % (job.get("state") or "من غير حالة واضحة")]
+    if job.get("eta"):
+        bits.append("الوقت المتوقع في السجل: %s." % job["eta"])
+    bits.append("الرندر نفسه بيحصل على Muse بحساب Mo، وأنا ماعنديش الملف.")
+    return " ".join(bits)
+
+
+def video_intent(text):
+    """Return "" for any other message, else "ask" or "status".
+
+    "ask" is a request to make or hand over a video. "status" is a question
+    about where the videos are, or a complaint that they are late or missing:
+    both get the render state, and a status answer never promises a new render.
+    """
+    t = normalize_ar(text)
+    if not t:
+        return ""
+    if any(word in t for word in VIDEO_DOCS):
+        return ""
+    if any(word in t for word in VIDEO_LATE_WORDS):
+        return "status"
+    if not any(word in t for word in VIDEO_NOUNS):
+        return ""
+    if any(pattern.search(t) for pattern in VIDEO_STATUS_PATTERNS):
+        return "status"
+    if any(word in t for word in VIDEO_ASKS):
+        return "ask"
+    return "ask" if VIDEO_SECONDS.search(t) else ""
 
 
 def wants_video(text):
-    """Is this message asking for a video to be made or handed over?"""
-    t = (text or "").lower()
-    if not t:
-        return False
-    if not any(word in t for word in VIDEO_NOUNS):
-        return False
-    if any(word in t for word in VIDEO_DOCS):
-        return False
-    if any(word in t for word in VIDEO_ASKS):
-        return True
-    return bool(VIDEO_SECONDS.search(t))
+    """Is this message asking for a video, or asking where one is?"""
+    return bool(video_intent(text))
 
 
 def clean_prompt(message, me):
@@ -586,9 +692,16 @@ def handle_message(token, update):
     is_lead = bool(LEAD_BOT and me["username"] == LEAD_BOT)
     text_raw = (message.get("text") or message.get("caption") or "").strip()
 
-    # A video request gets one honest answer instead of a brain that promises a
-    # render it has no way to do. Fixed text, no ETA, no "on it", no file.
-    if wants_video(text_raw):
+    # A video request, a "where are the videos" question and a "you are late"
+    # complaint all get the render state instead of a brain that can promise a
+    # render it has no way to do. Fixed text, no ETA without a job record, no
+    # "on it", no file.
+    intent = video_intent(text_raw)
+    if intent == "status":
+        log("video-status", "msg=%s" % message.get("message_id"), token)
+        return send_reply(token, chat_id, message, name, video_status_reply(chat_id),
+                          kind="replied-video-status")
+    if intent:
         log("video-limit", "msg=%s" % message.get("message_id"), token)
         return send_reply(token, chat_id, message, name, VIDEO_LIMIT_REPLY,
                           kind="replied-video-limit")
@@ -739,6 +852,7 @@ class Handler(BaseHTTPRequestHandler):
                 "tokens": len(BOT_TOKENS),
                 "bots_seen": bots_seen,
                 "backend": BACKEND_MODE,
+                "video_guard": VIDEO_GUARD,
                 "stats": stats,
                 "uptime_s": int(time.time() - BOOT),
             })
