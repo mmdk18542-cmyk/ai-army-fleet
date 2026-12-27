@@ -102,6 +102,8 @@ OPENROUTER_MODELS = split_list(env("OPENROUTER_MODELS", "meta/muse-ember-1.1:fre
 GEMINI_BASE = env("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
 PUBLIC_URL = (env("PUBLIC_URL") or env("RENDER_EXTERNAL_URL")).rstrip("/")
 ADMIN_KEY = env("ADMIN_KEY")
+# Dedicated key for the narrow, outbound /say route. Never reuse FEED_KEY.
+SAY_KEY = env("SAY_KEY")
 # Read-only key: unlocks /feed only, never /cleanup, /setup or /unset.
 FEED_KEY = env("FEED_KEY")
 WEBHOOK_SECRET = env("WEBHOOK_SECRET")
@@ -836,6 +838,92 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code, obj):
         self._send(code, json.dumps(obj, ensure_ascii=False))
 
+    def _handle_say(self):
+        # Fail closed: /say is disabled until a dedicated key is configured.
+        if not SAY_KEY:
+            self._json(503, {"ok": False, "error": "say_not_configured"})
+            return
+        authorization = self.headers.get("Authorization") or ""
+        scheme, separator, supplied = authorization.partition(" ")
+        authorized = (scheme.lower() == "bearer" and bool(separator) and bool(supplied)
+                      and hmac.compare_digest(supplied.encode("utf-8"),
+                                              SAY_KEY.encode("utf-8")))
+        if not authorized:
+            self._json(403, {"ok": False, "error": "unauthorized"})
+            return
+        if not ALLOWED_GROUP_ID:
+            self._json(503, {"ok": False, "error": "group_not_configured"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._json(400, {"ok": False, "error": "invalid_content_length"})
+            return
+        if length <= 0:
+            self._json(400, {"ok": False, "error": "json_body_required"})
+            return
+        if length > 8192:
+            self._json(413, {"ok": False, "error": "request_too_large"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            self._json(400, {"ok": False, "error": "invalid_json"})
+            return
+        if not isinstance(payload, dict):
+            self._json(400, {"ok": False, "error": "json_object_required"})
+            return
+        target = payload.get("target")
+        text = payload.get("text")
+        if not isinstance(target, str) or not isinstance(text, str):
+            self._json(400, {"ok": False, "error": "target_and_text_required"})
+            return
+        target = target.strip()
+        if target.startswith("@"):
+            target = target[1:]
+        if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", target):
+            self._json(400, {"ok": False, "error": "invalid_target"})
+            return
+        target = target.lower()
+        text = text.strip()
+        if not text:
+            self._json(400, {"ok": False, "error": "text_required"})
+            return
+
+        # Only dispatch to identities already loaded by the normal boot setup.
+        # A cold or incomplete fleet fails closed instead of doing a new lookup.
+        with IDENTITY_LOCK:
+            by_username = {
+                (info.get("username") or "").lower(): (token, info)
+                for token, info in IDENTITY.items() if info.get("username")
+            }
+        lead_username = LEAD_BOT.lower()
+        lead_entry = by_username.get(lead_username)
+        if not lead_entry:
+            self._json(503, {"ok": False, "error": "lead_not_ready"})
+            return
+        target_entry = by_username.get(target)
+        if not target_entry or target == lead_username:
+            self._json(400, {"ok": False, "error": "target_must_be_another_fleet_bot"})
+            return
+
+        outgoing = "@%s %s" % (target, text)
+        if len(outgoing) > MAX_REPLY:
+            self._json(413, {"ok": False, "error": "text_too_long"})
+            return
+        if other_fleet_bot_addressed(target_entry[1], outgoing.lower()):
+            self._json(400, {"ok": False, "error": "one_fleet_bot_per_request"})
+            return
+        try:
+            sent = api_call(lead_entry[0], "sendMessage", chat_id=ALLOWED_GROUP_ID,
+                            text=outgoing, timeout=30)
+        except Exception as exc:
+            log("say-fail", type(exc).__name__, lead_entry[0])
+            self._json(502, {"ok": False, "error": "telegram_send_failed"})
+            return
+        self._json(200, {"ok": True, "message_id": (sent or {}).get("message_id"),
+                         "sent_as": lead_username, "target": target})
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -943,6 +1031,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/say":
+            self._handle_say()
+            return
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
         # Fail closed: without a configured secret every webhook call is

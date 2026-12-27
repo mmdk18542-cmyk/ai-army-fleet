@@ -25,9 +25,24 @@ makes Telegram retry (and never double-replies).
 | `GET /unset?key=ADMIN_KEY` | remove webhooks |
 | `GET /log` | last 60 log lines |
 | `POST /tg/<index>` | Telegram webhook for bot `<index>` |
+| `POST /say` | Authenticated, one-bot task dispatch into the configured group |
 
 Webhooks are registered automatically on boot when `PUBLIC_URL` (or Render's
 `RENDER_EXTERNAL_URL`) is set.
+
+### Authenticated task dispatch
+
+`POST /say` accepts JSON `{"target": "bot_username", "text": "task text"}` and
+requires `Authorization: Bearer <SAY_KEY>`. It posts one message to the fixed
+`ALLOWED_GROUP_ID` as the configured `LEAD_BOT`, prefixing the text with the
+single target bot mention. The target must be another identity already loaded
+by the fleet; send one request per bot. The endpoint only calls Telegram
+`sendMessage`; it does not register, replace, or delete webhooks. If `SAY_KEY`
+is unset, the route returns 503 without sending; a missing or incorrect key
+returns 403. An unready lead or missing group configuration also fails closed.
+For replies to work, keep the existing `BOT_TOKENS`, `ALLOWED_GROUP_ID`,
+`WEBHOOK_SECRET`, and `PUBLIC_URL` or Render's `RENDER_EXTERNAL_URL` set.
+`LEAD_BOT` defaults to `musemusemusemusebot`.
 
 ## Environment
 
@@ -41,8 +56,11 @@ AIARMY_URL        default https://ai-army-3d-api.onrender.com
 AIARMY_AGENT_ID   default 1
 GEMINI_API_KEYS   optional fallback keys
 GEMINI_MODEL      default gemini-2.0-flash
+LEAD_BOT          default musemusemusemusebot; lead sender for /say
+PUBLIC_URL        optional override for RENDER_EXTERNAL_URL
 ADMIN_KEY         required by /setup and /unset
-WEBHOOK_SECRET    optional shared secret for webhook calls
+SAY_KEY           dedicated bearer key required to enable /say; unset means /say returns 503
+WEBHOOK_SECRET    required to accept Telegram webhook requests
 PORT              default 10000
 ```
 
