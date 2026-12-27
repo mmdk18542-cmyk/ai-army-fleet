@@ -839,6 +839,26 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False))
 
     def _handle_say(self):
+        # Read the request body before any refusal. An unread body stays in the
+        # connection, and behind a proxy that reuses its upstream socket it
+        # desyncs the next request, so a refused /say could break the call that
+        # follows it. Drain first, then decide.
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self.close_connection = True
+            self._json(400, {"ok": False, "error": "invalid_content_length"})
+            return
+        if length < 0:
+            self.close_connection = True
+            self._json(400, {"ok": False, "error": "invalid_content_length"})
+            return
+        if length > 8192:
+            # Too large to drain safely: answer and close so the socket is not reused.
+            self.close_connection = True
+            self._json(413, {"ok": False, "error": "request_too_large"})
+            return
+        raw_body = self.rfile.read(length) if length > 0 else b""
         # Fail closed: /say is disabled until a dedicated key is configured.
         if not SAY_KEY:
             self._json(503, {"ok": False, "error": "say_not_configured"})
@@ -854,19 +874,11 @@ class Handler(BaseHTTPRequestHandler):
         if not ALLOWED_GROUP_ID:
             self._json(503, {"ok": False, "error": "group_not_configured"})
             return
-        try:
-            length = int(self.headers.get("Content-Length") or "0")
-        except ValueError:
-            self._json(400, {"ok": False, "error": "invalid_content_length"})
-            return
-        if length <= 0:
+        if not raw_body:
             self._json(400, {"ok": False, "error": "json_body_required"})
             return
-        if length > 8192:
-            self._json(413, {"ok": False, "error": "request_too_large"})
-            return
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            payload = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             self._json(400, {"ok": False, "error": "invalid_json"})
             return
