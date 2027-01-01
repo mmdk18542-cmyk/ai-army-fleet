@@ -106,6 +106,25 @@ ADMIN_KEY = env("ADMIN_KEY")
 SAY_KEY = env("SAY_KEY")
 # Read-only key: unlocks /feed only, never /cleanup, /setup or /unset.
 FEED_KEY = env("FEED_KEY")
+# Read access for the feed. A dispatcher that holds the /say key can read the
+# feed back too, so one operator key covers a full round trip.
+FEED_AUTH = "feed-auth-v2"
+
+
+def feed_key_ok(*candidates):
+    """True when any supplied read key matches a configured one.
+
+    FEED_KEY, ADMIN_KEY and SAY_KEY all open the read-only feed. An unset key
+    never matches, so an empty value cannot open the feed.
+    """
+    for candidate in candidates:
+        if not candidate:
+            continue
+        for configured in (FEED_KEY, ADMIN_KEY, SAY_KEY):
+            if configured and hmac.compare_digest(candidate.encode("utf-8"),
+                                                  configured.encode("utf-8")):
+                return True
+    return False
 WEBHOOK_SECRET = env("WEBHOOK_SECRET")
 MAX_REPLY = 3500
 AIARMY_TIMEOUT = int(env("AIARMY_TIMEOUT", "5"))
@@ -953,6 +972,7 @@ class Handler(BaseHTTPRequestHandler):
                 "bots_seen": bots_seen,
                 "backend": BACKEND_MODE,
                 "video_guard": VIDEO_GUARD,
+                "feed_auth": FEED_AUTH,
                 "stats": stats,
                 "uptime_s": int(time.time() - BOOT),
             })
@@ -970,8 +990,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/feed":
             key = (query.get("key") or [""])[0]
-            allowed = bool(FEED_KEY and key == FEED_KEY) or bool(ADMIN_KEY and key == ADMIN_KEY)
-            if not allowed:
+            authorization = self.headers.get("Authorization") or ""
+            scheme, separator, supplied = authorization.partition(" ")
+            bearer = supplied if (scheme.lower() == "bearer" and separator) else ""
+            if not feed_key_ok(key, bearer):
                 self._json(403, {"ok": False, "error": "bad key"})
                 return
             try:

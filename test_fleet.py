@@ -135,6 +135,27 @@ class ReplyTests(unittest.TestCase):
             self.assertEqual(fleet.video_status_reply(999), fleet.VIDEO_NO_RENDER_REPLY)
 
 
+class FeedAuthTests(unittest.TestCase):
+    def test_any_configured_read_key_opens_the_feed(self):
+        with mock.patch.object(fleet, "FEED_KEY", "feed"), \
+             mock.patch.object(fleet, "ADMIN_KEY", "admin"), \
+             mock.patch.object(fleet, "SAY_KEY", "say"):
+            self.assertTrue(fleet.feed_key_ok("feed"))
+            self.assertTrue(fleet.feed_key_ok("admin"))
+            self.assertTrue(fleet.feed_key_ok("say"))
+            self.assertTrue(fleet.feed_key_ok("", "say"))
+            self.assertFalse(fleet.feed_key_ok("nope"))
+            self.assertFalse(fleet.feed_key_ok(""))
+            self.assertFalse(fleet.feed_key_ok(None))
+
+    def test_unset_keys_never_match(self):
+        with mock.patch.object(fleet, "FEED_KEY", ""), \
+             mock.patch.object(fleet, "ADMIN_KEY", ""), \
+             mock.patch.object(fleet, "SAY_KEY", ""):
+            self.assertFalse(fleet.feed_key_ok(""))
+            self.assertFalse(fleet.feed_key_ok("anything"))
+
+
 class RoutingTests(unittest.TestCase):
     """handle_message end to end, with identity, send_reply and think replaced."""
 

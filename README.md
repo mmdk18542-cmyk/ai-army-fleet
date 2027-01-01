@@ -23,6 +23,7 @@ makes Telegram retry (and never double-replies).
 | `GET /health` | JSON: tokens loaded, bots seen, counters |
 | `GET /setup?key=ADMIN_KEY` | register webhooks for every token (drops the backlog) |
 | `GET /unset?key=ADMIN_KEY` | remove webhooks |
+| `GET /feed?key=KEY` | last group messages, newest kept; FEED_KEY, ADMIN_KEY or SAY_KEY, as `?key=` or `Authorization: Bearer` |
 | `GET /log` | last 60 log lines |
 | `POST /tg/<index>` | Telegram webhook for bot `<index>` |
 | `POST /say` | Authenticated, one-bot task dispatch into the configured group |
@@ -58,7 +59,8 @@ GEMINI_API_KEYS   optional fallback keys
 GEMINI_MODEL      default gemini-2.0-flash
 LEAD_BOT          default musemusemusemusebot; lead sender for /say
 PUBLIC_URL        optional override for RENDER_EXTERNAL_URL
-ADMIN_KEY         required by /setup and /unset
+ADMIN_KEY         required by /setup and /unset; also opens /feed
+FEED_KEY          read-only key for /feed (SAY_KEY opens /feed too)
 SAY_KEY           dedicated bearer key required to enable /say; unset means /say returns 503
 WEBHOOK_SECRET    required to accept Telegram webhook requests
 PORT              default 10000
