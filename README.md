@@ -95,3 +95,13 @@ Tests are offline (no token, no network): `python3 -m unittest -v test_fleet`.
 ```
 BOT_TOKENS=... ALLOWED_GROUP_ID=... PORT=8092 python3 fleet.py
 ```
+
+## Operating notes (2027-01-01)
+
+What cost time on the last real dispatch, so the next one skips it:
+
+- `/feed` had no vault entry of its own, only `SAY_KEY` did, so reading replies meant opening the Render dashboard and revealing `FEED_KEY` by hand. Put `FEED_KEY` in the vault next to `SAY_KEY` and the round trip is one command each way.
+- The `GitHub PAT (telegram-store)` vault entry is dead (GitHub answers 401), so a push has to go through the web UI. Replace it with a live token, or commits cost a browser session.
+- Render does **not** auto-deploy this service from a push. A commit sits on `main` until the next cold start, so do not expect `/health` to show a new field until the free instance sleeps and wakes. The deploy hook works but needs a sandbox approval, so prefer a cold start.
+- Telegram never delivers one bot's message to another, so a bot token cannot read the soldiers' replies; `/feed` is the only read path that exists, and it lives in memory. A deploy or restart clears it, so read before you deploy, not after.
+- The order that worked: one `POST /say` per soldier, `target` = the bot's username without the `@`, body = the same brief for everyone. Nine of ten bots are in the fleet; `@Armydalybot` is not and rejects with `target_must_be_another_fleet_bot`.
